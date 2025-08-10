@@ -1,0 +1,235 @@
+import os
+import time
+import json
+import logging
+from datetime import datetime, timezone
+
+import requests
+from telegram import Bot, ParseMode
+
+# Configuration Telegram
+TELEGRAM_BOT_TOKEN = "7308358542:AAGzegxV8Bft6b_3ii3ehI7h0VD_UviBUIY"
+TELEGRAM_CHAT_ID = "6001498448"
+
+# Configuration du bot
+CONFIG = {
+    'CHAIN': 'solana',
+    'POLL_INTERVAL': 30,  # secondes
+    'MIN_LIQUIDITY_USD': 5000,
+    'MAX_FDV_USD': 50000,
+    'MIN_VOLUME_1H_USD': 1000,
+    'MIN_HOLDERS': 20,
+    'MAX_AGE_HOURS': 6,
+    'DEXSCREENER_API': 'https://api.dexscreener.com/latest/dex/pairs',
+}
+
+logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s: %(message)s')
+logger = logging.getLogger(__name__)
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+def parse_iso_ts(ts_str):
+    try:
+        return datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
+    except Exception:
+        return None# Mémoire simple pour éviter les doublons
+seen_pairs = set()
+
+class Collector:
+    def __init__(self, config):
+        self.config = config
+        self.session = requests.Session()
+
+    def fetch_new_pairs(self):
+        api = self.config['DEXSCREENER_API']
+        try:
+            resp = self.session.get(api, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+
+            pairs = []
+            if isinstance(data, dict):
+                if 'pairs' in data and isinstance(data['pairs'], list):
+                    pairs = data['pairs']
+                elif 'pairs' in data and isinstance(data['pairs'], dict):
+                    pairs = list(data['pairs'].values())
+                else:
+                    for v in data.values():
+                        if isinstance(v, list):
+                            pairs = v
+                            break
+            elif isinstance(data, list):
+                pairs = data
+
+            filtered = []
+            for p in pairs:
+                chain = p.get('chain') or p.get('network') or p.get('dexId') or ''
+                if chain and self.config['CHAIN'].lower() in str(chain).lower():
+                    filtered.append(p)
+                else:
+                    pid = p.get('pairId') or p.get('id') or p.get('pair') or ''
+                    if pid and self.config['CHAIN'].lower() in str(pid).lower():
+                        filtered.append(p)
+
+            return filtered
+
+        except Exception as e:
+            logger.warning(f"Collector fetch error: {e}")
+            return []class Analyzer:
+    def __init__(self, config):
+        self.config = config
+
+    def analyze(self, pair):
+        name = pair.get('pair') or pair.get('name') or pair.get('symbol') or 'UNKNOWN'
+        token_symbol = pair.get('tokenSymbol') or pair.get('symbol') or name
+        liquidity = self._get_float(pair, ['liquidityUsd', 'liquidity', 'liquidity_usd'])
+        volume_1h = self._get_float(pair, ['volume1h', 'volume_1h', 'volumeUsd1h', 'volumeUsd'])
+        fdv = self._get_float(pair, ['fdv', 'fdvUsd', 'fdv_usd'])
+        created_ts = pair.get('createdAt') or pair.get('createdAtTimestamp') or pair.get('listedAt') or None
+        holders = int(self._get_float(pair, ['holders', 'numHolders']) or 0)
+        lp_locked = pair.get('lpLocked') if 'lpLocked' in pair else None
+        mint_renounced = pair.get('mintRenounced') if 'mintRenounced' in pair else None
+
+        age_hours = None
+        if created_ts:
+            dt = parse_iso_ts(str(created_ts))
+            if dt:
+                age_hours = (now_utc() - dt).total_seconds() / 3600.0
+
+        reasons = []
+        score = 0
+
+        if liquidity is None or liquidity < self.config['MIN_LIQUIDITY_USD']:
+            reasons.append(f"Liquidity too low: {liquidity}")
+            return None
+        if volume_1h is None or volume_1h < self.config['MIN_VOLUME_1H_USD']:
+            reasons.append(f"Volume 1h too low: {volume_1h}")
+            return None
+        if fdv is not None and fdv > self.config['MAX_FDV_USD']:
+            reasons.append(f"FDV too high: {fdv}")
+            return None
+        if holders is not None and holders < self.config['MIN_HOLDERS']:
+            reasons.append(f"Too few holders: {holders}")
+            return None
+        if age_hours is not None and age_hours > self.config['MAX_AGE_HOURS']:
+            reasons.append(f"Older than max age: {age_hours:.1f}h")
+            return None
+
+        liquidity_score = min(1.0, liquidity / (self.config['MIN_LIQUIDITY_USD'] * 10))
+        score += liquidity_score * 20
+
+        volume_score = min(1.0, volume_1h / (self.config['MIN_VOLUME_1H_USD'] * 10))
+        score += volume_score * 25
+
+        holder_score = min(1.0, holders / (self.config['MIN_HOLDERS'] * 10))
+        score += holder_score * 20
+
+        trust_score = 0
+        if lp_locked is True or str(lp_locked).lower() == 'true':
+            trust_score += 1
+        if mint_renounced is True or str(mint_renounced).lower() == 'true':
+            trust_score += 1
+        score += (trust_score / 2.0) * 15
+
+        if age_hours is not None:
+            recency = max(0.0, (self.config['MAX_AGE_HOURS'] - age_hours) / self.config['MAX_AGE_HOURS'])
+            score += recency * 20
+        else:
+            score += 10
+
+        final_score = int(min(100, score))
+
+        summary = {
+            'name': name,
+            'symbol': token_symbol,
+            'liquidity': liquidity,
+            'volume_1h': volume_1h,
+            'fdv': fdv,
+            'holders': holders,
+            'age_hours': age_hours,
+            'lp_locked': lp_locked,
+            'mint_renounced': mint_renounced,
+            'score': final_score,
+            'reasons': reasons,
+            'raw': pair,
+        }
+        return summary
+
+    def _get_float(self, d, keys):
+        for k in keys:
+            if k in d and d[k] is not None:
+                try:
+                    return float(d[k])
+                except Exception:
+                    pass
+        return Noneclass Notifier:
+    def __init__(self, token, chat_id):
+        self.bot = Bot(token=token)
+        self.chat_id = chat_id
+
+    def send_alert(self, summary):
+        name = summary['name']
+        symbol = summary['symbol']
+        liquidity = summary['liquidity']
+        volume_1h = summary['volume_1h']
+        fdv = summary['fdv']
+        holders = summary['holders']
+        age = summary['age_hours']
+        lp_locked = summary['lp_locked']
+        mint_renounced = summary['mint_renounced']
+        score = summary['score']
+
+        dex_link = None
+        if 'raw' in summary and 'dexScreenerUrl' in summary['raw']:
+            dex_link = summary['raw']['dexScreenerUrl']
+        elif 'raw' in summary and 'url' in summary['raw']:
+            dex_link = summary['raw']['url']
+
+        msg = f"🚀 *Nouveau Token Solana détecté !*\n\n"
+        msg += f"*Nom:* {name} ({symbol})\n"
+        msg += f"*Liquidité:* ${liquidity:,.0f}\n"
+        msg += f"*Volume 1h:* ${volume_1h:,.0f}\n"
+        msg += f"*FDV:* ${fdv:,.0f}\n" if fdv else ""
+        msg += f"*Holders:* {holders}\n"
+        msg += f"*Âge:* {age:.1f}h\n" if age else ""
+        msg += f"*LP Lock:* {'Oui' if lp_locked else 'Non'}\n"
+        msg += f"*Mint Renounced:* {'Oui' if mint_renounced else 'Non'}\n"
+        msg += f"*Score de confiance:* {score}/100\n"
+        if dex_link:
+            msg += f"\n[Voir graphique DexScreener]({dex_link})"
+
+        try:
+            self.bot.send_message(chat_id=self.chat_id, text=msg, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=False)
+            return True
+        except Exception as e:
+            logging.error(f"Erreur envoi Telegram: {e}")
+            return Falsedef main():
+    collector = Collector(CONFIG)
+    analyzer = Analyzer(CONFIG)
+    notifier = Notifier(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
+
+    global seen_pairs
+
+    logging.info("Bot démarré, début de la surveillance des tokens Solana...")
+
+    while True:
+        pairs = collector.fetch_new_pairs()
+        for pair in pairs:
+            pair_id = pair.get('pairAddress') or pair.get('id') or pair.get('pairId') or pair.get('pair') or pair.get('name')
+            if not pair_id or pair_id in seen_pairs:
+                continue
+            seen_pairs.add(pair_id)
+
+            summary = analyzer.analyze(pair)
+            if summary:
+                sent = notifier.send_alert(summary)
+                if sent:
+                    logging.info(f"Alerte envoyée pour {summary['name']} ({summary['symbol']})")
+                else:
+                    logging.warning(f"Échec de l'envoi pour {summary['name']} ({summary['symbol']})")
+
+        time.sleep(CONFIG['POLL_INTERVAL'])
+
+if __name__ == "__main__":
+    main()
